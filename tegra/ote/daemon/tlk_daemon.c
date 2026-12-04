@@ -31,38 +31,43 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/ioctl.h>
+#include <unistd.h>
 
 #include <client/ote_client.h>
 
 #include <android/log.h>
 #include <utils/Log.h>
 
-#define OTE_NEW_REQ_MAX_FAILURES	50
-
 int main(int argc, char* argv[])
 {
-	ote_file_req *req;
+	ote_file_req *req = NULL;
 	te_error_t err = OTE_SUCCESS;
-	int fd = 0;
+	int fd = -1;
 	mode_t mode = S_IRUSR | S_IWUSR | S_IRGRP;
 	char *homedir = NULL, *file = NULL, *fileloc = NULL;
+	size_t fileloc_prefix_len = 0, name_len = 0;
 	pid_t pid, sid;
 	struct stat dstat;
-	int result = 0, req_failures;
+	int result = 0;
 
 	char devicename[64];
-	int dev_fd = 0;
+	int dev_fd = -1;
 
 	if (argc < 3) {
 		ALOGE("insufficient input arguments\n");
-		exit(2);
+		return 2;
 	}
 
-	while (argc != 0) {
+	while (argc > 1) {
 		argv++;
 		argc--;
-		if (strncmp(argv[0], "--storagedir",
-					strlen("--storagedir")) == 0) {
+		if (strcmp(argv[0], "--storagedir") == 0) {
+			if (argc < 2) {
+				ALOGE("missing argument for --storagedir\n");
+				free(fileloc);
+				return 2;
+			}
+			free(fileloc);
 			fileloc = malloc(strlen(argv[1]) + strlen("/tlk/") +
 					OTE_MAX_FILE_NAME_LEN + 1);
 			if (!fileloc) {
@@ -70,9 +75,15 @@ int main(int argc, char* argv[])
 				return 2;
 			}
 
-			strncpy(fileloc, argv[1], strlen(argv[1]));
-			argc -= 2;
+			strcpy(fileloc, argv[1]);
+			argv++;
+			argc--;
 		}
+	}
+
+	if (!fileloc) {
+		ALOGE("missing --storagedir argument\n");
+		return 2;
 	}
 
 	result = stat(fileloc, &dstat);
@@ -97,7 +108,7 @@ int main(int argc, char* argv[])
 		return 1;
 	}
 
-	strncat(fileloc, "/tlk", strlen("/tlk"));
+	strcat(fileloc, "/tlk");
 
 	/*
 	 * Turns this application into a daemon => fork off parent process
@@ -143,11 +154,12 @@ int main(int argc, char* argv[])
 	homedir = malloc(strlen(fileloc) + 1);
 	if (!homedir) {
 		ALOGE("Out of memory\n");
+		close(dev_fd);
 		free(fileloc);
 		return 2;
 	}
 
-	strncpy(homedir, fileloc, strlen(fileloc));
+	strcpy(homedir, fileloc);
 
 	/*
 	 * create tlk directory with read/write/search permissions for owner
@@ -159,22 +171,26 @@ int main(int argc, char* argv[])
 	req = malloc(sizeof(ote_file_req));
 	if (!req) {
 		ALOGE("Request allocation failed\n");
-		req->error = -ENOMEM;
+		err = -ENOMEM;
 		goto exit;
 	}
 
 	strcat(fileloc, "/");
+	fileloc_prefix_len = strlen(fileloc);
 
 	for (;;) {
 		memset(req, 0, sizeof(ote_file_req));
 
 		/* get new file request */
-		req_failures = OTE_NEW_REQ_MAX_FAILURES;
 		do {
 			result = ioctl(dev_fd, TE_IOCTL_FILE_NEW_REQ, req);
-			if (result < 0)
-				ALOGE("IOCTL_FILE_NEW_REQ returned %d\n", errno);
-		} while ((result < 0) && (errno == ENODATA) && (--req_failures > 0));
+			if (result < 0) {
+				int saved_errno = errno;
+				if (saved_errno != ENODATA && saved_errno != EINTR)
+					ALOGE("IOCTL_FILE_NEW_REQ returned %d\n", saved_errno);
+				errno = saved_errno;
+			}
+		} while ((result < 0) && (errno == ENODATA || errno == EINTR));
 
 		if (result < 0) {
 			ALOGE("IOCTL_FILE_NEW_REQ Failed (%d)\n", errno);
@@ -209,27 +225,21 @@ int main(int argc, char* argv[])
 			goto exit;
 		}
 
-		req->user_data_buf = malloc(req->data_len);
+		req->user_data_buf = malloc(req->data_len ? req->data_len : 1);
 		if (!req->user_data_buf) {
 			ALOGE("Data memory allocation failed\n");
 			req->error = -ENOMEM;
 			goto exit;
 		}
 
-		file = fileloc + strlen(argv[1]) + strlen("/tlk/");
-		if (!file) {
-			ALOGE("file memory allocation failed\n");
-			err = -ENOMEM;
-			goto exit;
-		}
+		file = fileloc + fileloc_prefix_len;
 
-		if (strlen(req->name) > OTE_MAX_FILE_NAME_LEN) {
-			err = -EINVAL;
-			goto exit;
+		{
+			const char *nul = memchr(req->name, '\0', OTE_MAX_FILE_NAME_LEN);
+			name_len = nul ? (size_t)(nul - req->name) : OTE_MAX_FILE_NAME_LEN;
 		}
-
-		memset(file, 0, OTE_MAX_FILE_NAME_LEN);
-		strncpy(file, req->name, strlen(req->name));
+		memset(file, 0, OTE_MAX_FILE_NAME_LEN + 1);
+		memcpy(file, req->name, name_len);
 		file = fileloc;
 
 		ALOGD("New request: (%s) %s\n", file,
@@ -252,7 +262,7 @@ int main(int argc, char* argv[])
 				goto wait;
 			}
 
-			ALOGI("read %d bytes\n", req->data_len);
+			ALOGI("read %lu bytes\n", req->data_len);
 			req->error = read(fd, req->user_data_buf, req->data_len);
 			if (req->error <= 0) {
 				ALOGE("%s failed to read\n", file);
@@ -280,7 +290,7 @@ int main(int argc, char* argv[])
 				goto exit;
 			}
 
-			ALOGI("write %d bytes\n", req->data_len);
+			ALOGI("write %lu bytes\n", req->data_len);
 			req->error = write(fd, req->user_data_buf,
 					req->data_len);
 			if (req->error <= 0) {
@@ -294,7 +304,7 @@ int main(int argc, char* argv[])
 			break;
 
 		case OTE_FILE_REQ_DELETE:
-			fd = 0;
+			fd = -1;
 			remove(file);
 			req->error = 0;
 			break;
@@ -305,7 +315,7 @@ int main(int argc, char* argv[])
 				/* return file size in bytes */
 				req->error = 0;
 				req->result = dstat.st_size;
-				ALOGI("%s contains %d bytes\n", file,
+				ALOGI("%s contains %lu bytes\n", file,
 						req->result);
 			} else {
 				ALOGE("'%s' does not exist, is incorrect or "
@@ -321,25 +331,30 @@ int main(int argc, char* argv[])
 		}
 
 wait:
-		if (fd)
+		if (fd >= 0) {
 			close(fd);
+			fd = -1;
+		}
 
 		/* indicate completion */
 		ioctl(dev_fd, TE_IOCTL_FILE_REQ_COMPLETE, req);
 		free(req->user_data_buf);
+		req->user_data_buf = NULL;
 	}
 
 exit:
-	if (fd)
+	if (fd >= 0)
 		close(fd);
-	if (dev_fd)
+	if (dev_fd >= 0)
 		close(dev_fd);
 	free(fileloc);
 	free(homedir);
-	free(file);
-	free(req->user_data_buf);
-	free(req);
+	if (req) {
+		free(req->user_data_buf);
+		free(req);
+	}
 
 	ALOGE("exit\n");
+	(void)err;
 	return 0;
 }
